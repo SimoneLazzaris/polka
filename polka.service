@@ -1,0 +1,11 @@
+[Unit]
+Description=SMTP policy daemon 
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/polka
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+
