@@ -60,6 +60,10 @@ func init() {
 }
 
 func main() {
+	if err := validateConfig(); err != nil {
+		fmt.Fprintln(os.Stderr, "Configuration error:", err)
+		os.Exit(1)
+	}
 	if *xdebug {
 		fmt.Println("Starting in debug mode")
 	}
@@ -102,13 +106,25 @@ func main() {
 	cancelPing()
 
 	slots := make(chan struct{}, maxConcurrentReqs)
+	var acceptBackoff time.Duration
 	for {
 		// Listen for an incoming connection.
 		conn, err := l.Accept()
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				if acceptBackoff == 0 {
+					acceptBackoff = 5 * time.Millisecond
+				} else if acceptBackoff *= 2; acceptBackoff > time.Second {
+					acceptBackoff = time.Second
+				}
+				xlog.Errorf("Error accepting connection: %s; retrying in %s", err.Error(), acceptBackoff)
+				time.Sleep(acceptBackoff)
+				continue
+			}
 			xlog.Errorf("Error accepting: %s", err.Error())
 			os.Exit(1)
 		}
+		acceptBackoff = 0
 		// Handle connections in a new goroutine.
 		slots <- struct{}{}
 		go func() {
@@ -159,11 +175,11 @@ func set_dbtype(db string) int {
 	}
 }
 
+var placeholderRe = regexp.MustCompile(`\$\d+`)
+
 func qfix(q string) string {
-	m := regexp.MustCompile(`\$\d+`)
 	if xdbtype == DB_MYSQL {
-		res := m.ReplaceAllString(q, "?")
-		return res
+		return placeholderRe.ReplaceAllString(q, "?")
 	}
 	return q
 }
