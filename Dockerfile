@@ -6,7 +6,7 @@ COPY *.go ./
 ENV CGO_ENABLED=0
 RUN go build
 
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian13
 COPY --from=builder /src/polka /usr/local/bin/polka
 EXPOSE 9093
 ENTRYPOINT ["/usr/local/bin/polka"]
