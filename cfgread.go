@@ -24,17 +24,19 @@ func InitCfg(path string) {
 		panic(fmt.Sprintf("Unable to read configuration file %s: %s", path, err))
 	}
 	defer f.Close()
-	rd := bufio.NewReader(f)
-	for {
-		lin, err := rd.ReadString('\n')
-		if err != nil {
-			break
-		}
-		lin = strings.Trim(lin, " \n\r")
-		vv := strings.SplitN(lin, "=", 2)
-		if len(vv) < 2 {
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		lin := strings.TrimSpace(sc.Text())
+		if lin == "" || strings.HasPrefix(lin, "#") {
 			continue
 		}
-		cfg[vv[0]] = vv[1]
+		key, val, found := strings.Cut(lin, "=")
+		if !found {
+			continue
+		}
+		cfg[strings.TrimSpace(key)] = strings.TrimSpace(val)
+	}
+	if err := sc.Err(); err != nil {
+		panic(fmt.Sprintf("Unable to read configuration file %s: %s", path, err))
 	}
 }
