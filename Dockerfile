@@ -1,11 +1,16 @@
 FROM golang:1.27 AS builder
-ARG COMMIT=unknown
+ARG COMMIT=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY *.go ./
+# .git is needed to derive the commit; .dockerignore keeps it in the context.
+COPY . .
 ENV CGO_ENABLED=0
-RUN go build -ldflags "-X main.commit=${COMMIT}"
+RUN if [ -z "${COMMIT}" ]; then \
+        git config --global --add safe.directory /src; \
+        COMMIT=$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown); \
+    fi; \
+    go build -buildvcs=false -ldflags "-X main.commit=${COMMIT}"
 
 FROM gcr.io/distroless/static-debian13
 COPY --from=builder /src/polka /usr/local/bin/polka

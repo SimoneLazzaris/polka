@@ -27,7 +27,14 @@ polka prints its first 8 characters at startup. Where that metadata is missing
 go build -ldflags "-X main.commit=$(git rev-parse --short=8 HEAD)"
 ```
 
-For Docker, pass it as a build argument:
+For Docker, just run:
+
+```sh
+docker build .
+```
+
+The Dockerfile reads the commit from `.git` in the build context. If the context
+has no `.git` (for example an exported source tree), pass it explicitly:
 
 ```sh
 docker build --build-arg COMMIT=$(git rev-parse --short=8 HEAD) .
