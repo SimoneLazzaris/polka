@@ -38,6 +38,11 @@ const (
 	maxConcurrentReqs   = 128
 )
 
+// failOpen controls what a blacklist check does when the database errors.
+// A database outage must not silently block mail, so errors accept the
+// message; set this to false to reject instead.
+const failOpen = true
+
 var (
 	xdbtype int
 	xlog    *logger
@@ -167,16 +172,20 @@ func qfix(q string) string {
 // *sql.Conn that the following transaction uses, because database/sql pools
 // connections and session state is not guaranteed to persist across calls.
 func fixSession(ctx context.Context, dbc *sql.Conn) error {
-	if xdbtype != DB_MYSQL {
-		// PostgreSQL: timezone and isolation are set through the DSN, and
-		// "set time_zone" is not a valid PostgreSQL statement.
-		return nil
-	}
-	if _, err := dbc.ExecContext(ctx, "set time_zone='+00:00'"); err != nil { // timezone UTC
-		return err
-	}
-	if _, err := dbc.ExecContext(ctx, "set session TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
-		return err
+	switch xdbtype {
+	case DB_MYSQL:
+		if _, err := dbc.ExecContext(ctx, "set time_zone='+00:00'"); err != nil { // timezone UTC
+			return err
+		}
+		if _, err := dbc.ExecContext(ctx, "set session TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+			return err
+		}
+	case DB_POSTGRES:
+		// Naive timestamp columns are read as UTC by extract(epoch ...), so
+		// the session must write now() as UTC too, regardless of host TZ.
+		if _, err := dbc.ExecContext(ctx, "SET TIME ZONE 'UTC'"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -191,15 +200,30 @@ func unix_tstamp(source string) string {
 	panic("Unknown database")
 
 }
+
+// insertPolicyQuery creates the policy row if it does not exist yet. Running
+// this before SELECT ... FOR UPDATE closes the race where two concurrent
+// first messages both find no row and both try to INSERT.
+func insertPolicyQuery(table string) string {
+	const cols = " (type, item, max, quota, ts) values ($1, $2, $3, 0, now())"
+	switch xdbtype {
+	case DB_MYSQL:
+		return "INSERT INTO " + table + cols + " ON DUPLICATE KEY UPDATE quota=quota"
+	case DB_POSTGRES:
+		return "INSERT INTO " + table + cols + " ON CONFLICT (type, item) DO NOTHING"
+	}
+	panic("Unknown database")
+}
+
 func sender_permitted(ctx context.Context, xdata connData, dbc *sql.Conn) bool {
 	if xdata.sender == "" {
 		return true
 	}
 	var cnt = 0
-	err := dbc.QueryRowContext(ctx, qfix("SELECT count(sender) FROM "+cfg["badmailfrom_table"]+" where $1 like sender"), xdata.sender).Scan(&cnt)
+	err := dbc.QueryRowContext(ctx, qfix("SELECT count(sender) FROM "+cfg["badmailfrom_table"]+" where lower($1) like lower(sender)"), xdata.sender).Scan(&cnt)
 	if err != nil {
-		xlog.Errorf("ERROR: %s", err.Error())
-		return true
+		xlog.Errorf("Bad sender lookup failed, failing open: %s", err.Error())
+		return failOpen
 	}
 	return cnt == 0
 }
@@ -209,18 +233,16 @@ func recipient_permitted(ctx context.Context, xdata connData, dbc *sql.Conn) boo
 		return true
 	}
 	var cnt = 0
-	err := dbc.QueryRowContext(ctx, qfix("SELECT count(rcpt) FROM "+cfg["badmailto_table"]+" where $1 like rcpt"), xdata.rcpt).Scan(&cnt)
+	err := dbc.QueryRowContext(ctx, qfix("SELECT count(rcpt) FROM "+cfg["badmailto_table"]+" where lower($1) like lower(rcpt)"), xdata.rcpt).Scan(&cnt)
 	if err != nil {
-		xlog.Errorf("ERROR: %s", err.Error())
-		return true
+		xlog.Errorf("Bad recipient lookup failed, failing open: %s", err.Error())
+		return failOpen
 	}
 	return cnt == 0
 }
 
 func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
-	var xtype, xitem, mx, quota, ts, s_now string
-	var fmax, fquota float64
-	var last_ts, i_now int64
+	var xtype, xitem string
 	sender_accounting, err_a := strconv.ParseInt(cfg["sender_accounting"], 10, 8)
 	if err_a != nil {
 		sender_accounting = 0
@@ -258,7 +280,7 @@ func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 	}
 	var repu_logmsg string
 	var repu_ok bool
-	if repu_ok, repu_logmsg = verify_reputation(xdata.sender, xdata.ip_address); !repu_ok {
+	if repu_ok, repu_logmsg = verify_reputation(ctx, xdata.sender, xdata.ip_address); !repu_ok {
 		return "REJECT bad reputation"
 	}
 	xmutex.Lock()
@@ -272,50 +294,53 @@ func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 		return "DUNNO"
 	}
 	defer tx.Rollback() // no-op after a successful Commit
+
+	res, err := tx.ExecContext(ctx, qfix(insertPolicyQuery(cfg["policy_table"])), xtype, xitem, cfg["defaultquota"])
+	if err != nil {
+		xlog.Errorf("INSERT ERROR: %s", err.Error())
+		if *xdebug {
+			fmt.Println("ERROR INSERTING:", err.Error())
+		}
+		return "DUNNO"
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		xlog.Infof("New item: %s:%s", xtype, xitem)
+	}
+
 	q := fmt.Sprintf("SELECT max, quota, %s, %s FROM %s where type=$1 and item=$2 FOR UPDATE", unix_tstamp("ts"), unix_tstamp("now()"), cfg["policy_table"])
 	if *xdebug {
 		fmt.Printf(":: %s :: WITH <%s,%s>\n", q, xtype, xitem)
 	}
-	err = tx.QueryRow(qfix(q), xtype, xitem).Scan(&mx, &quota, &ts, &s_now)
-	switch {
-	case err == sql.ErrNoRows:
-		if *xdebug {
-			fmt.Println("NOT FOUND")
-		}
-		xlog.Infof("New item: %s:%s", xtype, xitem)
-		fmax, _ = strconv.ParseFloat(cfg["defaultquota"], 64)
-		fquota = 0
-		// Use the database clock, like the rest of the quota math, so client
-		// clock skew cannot inflate the refill of a brand-new entry.
-		if err := tx.QueryRow(qfix("SELECT " + unix_tstamp("now()"))).Scan(&s_now); err != nil {
-			xlog.Errorf("ERROR READING DB TIME: %s", err.Error())
-			return "DUNNO"
-		}
-		i_now, _ = strconv.ParseInt(s_now, 10, 64)
-		last_ts = i_now
-		_, err = tx.Exec(qfix("INSERT INTO "+cfg["policy_table"]+" (type, item, max, quota, ts) values ($1, $2, $3, 0, now())"), xtype, xitem, cfg["defaultquota"])
-		if err != nil {
-			xlog.Errorf("INSERT ERROR: %s", err.Error())
-			if *xdebug {
-				fmt.Println("ERROR INSERTING:", err.Error())
-			}
-			return "DUNNO"
-		}
-	case err != nil:
-		xlog.Errorf("ERROR: %s", err.Error())
+	var maxVal, quotaVal sql.NullFloat64
+	var tsVal, nowVal sql.NullInt64
+	if err := tx.QueryRowContext(ctx, qfix(q), xtype, xitem).Scan(&maxVal, &quotaVal, &tsVal, &nowVal); err != nil {
+		xlog.Errorf("SELECT ERROR: %s", err.Error())
 		return "DUNNO"
-	default:
-		if *xdebug {
-			fmt.Println("FOUND: ", mx, quota, ts)
-		}
-		fmax, _ = strconv.ParseFloat(mx, 64)
-		fquota, _ = strconv.ParseFloat(quota, 64)
-		last_ts, _ = strconv.ParseInt(ts, 10, 64)
-		i_now, _ = strconv.ParseInt(s_now, 10, 64)
-		if *xdebug {
-			fmt.Println("DECODED: ", fmax, fquota, last_ts)
-		}
 	}
+	if !nowVal.Valid {
+		xlog.Error("SELECT ERROR: database returned no current time")
+		return "DUNNO"
+	}
+	i_now := nowVal.Int64
+	last_ts := i_now
+	if tsVal.Valid {
+		last_ts = tsVal.Int64
+	}
+	fmax := 0.0
+	if maxVal.Valid {
+		fmax = maxVal.Float64
+	} else if fmax, err = strconv.ParseFloat(cfg["defaultquota"], 64); err != nil {
+		xlog.Errorf("Invalid defaultquota %q: %s", cfg["defaultquota"], err.Error())
+		return "DUNNO"
+	}
+	fquota := 0.0
+	if quotaVal.Valid {
+		fquota = quotaVal.Float64
+	}
+	if *xdebug {
+		fmt.Println("DECODED: ", fmax, fquota, last_ts, i_now)
+	}
+
 	delta_t := i_now - last_ts
 	if *xdebug {
 		fmt.Println("DeltaT: ", delta_t)
@@ -328,9 +353,9 @@ func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 		xlog.Infof("DEFERRING overquota for item %s:%s [%.2f/%.2f]", xtype, xitem, fquota, fmax)
 		return "DEFER quota exceeded"
 	}
-	_, err = tx.Exec(qfix("UPDATE "+cfg["policy_table"]+" set quota=$1, ts=now() where type=$2 and item=$3"), fquota, xtype, xitem)
+	_, err = tx.ExecContext(ctx, qfix("UPDATE "+cfg["policy_table"]+" set quota=$1, ts=now() where type=$2 and item=$3"), fquota, xtype, xitem)
 	if err != nil {
-		xlog.Error("UPDATE ERROR" + err.Error())
+		xlog.Error("UPDATE ERROR: " + err.Error())
 		if *xdebug {
 			fmt.Println("ERROR UPDATING:", err.Error())
 		}
@@ -400,6 +425,9 @@ func handleRequest(conn net.Conn, db *sql.DB) {
 	defer dbc.Close()
 	if err := fixSession(ctx, dbc); err != nil {
 		xlog.Errorf("Error setting DB session: %s", err.Error())
+		conn.SetWriteDeadline(time.Now().Add(requestWriteTimeout))
+		conn.Write([]byte("action=DUNNO\n\n"))
+		return
 	}
 	resp := policy_verify(ctx, xdata, dbc)
 	conn.SetWriteDeadline(time.Now().Add(requestWriteTimeout))
