@@ -4,18 +4,22 @@ import (
 	"bufio"
 	"database/sql"
 	"fmt"
-	_ "github.com/go-sql-driver/mysql"
 	"math"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/lib/pq"
+
 	//	"log"
 	"flag"
-	"github.com/coreos/go-systemd/daemon"
-	"log/syslog"
 	"sync"
+
+	"github.com/coreos/go-systemd/daemon"
 )
 
 type connData struct {
@@ -26,9 +30,10 @@ type connData struct {
 }
 
 var (
-	xlog   *syslog.Writer
-	xdebug *bool
-	xmutex sync.Mutex
+	xdbtype int
+	xlog    *logger
+	xdebug  *bool
+	xmutex  sync.Mutex
 )
 
 func init() {
@@ -42,6 +47,7 @@ func main() {
 	if *xdebug {
 		fmt.Println("Starting in debug mode")
 	}
+	xlog = newLogger(cfg["logtype"])
 	daemon.SdNotify(false, "READY=1")
 	// Listen for incoming connections.
 	l, err := net.Listen("tcp", cfg["bind"]+":"+cfg["port"])
@@ -52,20 +58,30 @@ func main() {
 	defer l.Close()
 
 	// open connection to the database
-	db, err := sql.Open("mysql", fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?autocommit=true", cfg["dbuser"], cfg["dbpass"], cfg["dbhost"], cfg["dbport"], cfg["dbname"]))
+	dbtype := ""
+	if dbt, ok := cfg["dbtype"]; ok {
+		dbtype = dbt
+	} else {
+		dbtype = "mysql"
+	}
+	xdbtype = set_dbtype(dbtype)
+
+	connstring := make_connstring(xdbtype)
+	if *xdebug {
+		xlog.Infof("connecting to %s", connstring)
+	}
+	db, err := sql.Open(dbtype, connstring)
 	if err != nil {
-		fmt.Println("ERROR CONNECTING MYSQL")
-		os.Exit(1)
+		xlog.Errorf("Error connecting to the database: %s", err.Error())
+		os.Exit(99)
 	}
 	defer db.Close()
-
-	xlog, _ = syslog.New(syslog.LOG_INFO|syslog.LOG_MAIL, "POLKA")
 
 	for {
 		// Listen for an incoming connection.
 		conn, err := l.Accept()
 		if err != nil {
-			xlog.Err("Error accepting: " + err.Error())
+			xlog.Errorf("Error accepting: %s", err.Error())
 			os.Exit(1)
 		}
 		// Handle connections in a new goroutine.
@@ -73,14 +89,61 @@ func main() {
 	}
 }
 
+func make_connstring(dbtype int) string {
+	switch dbtype {
+	case DB_MYSQL:
+		return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?autocommit=true", cfg["dbuser"], cfg["dbpass"], cfg["dbhost"], cfg["dbport"], cfg["dbname"])
+	case DB_POSTGRES:
+		return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", cfg["dbhost"], cfg["dbport"], cfg["dbuser"], cfg["dbpass"], cfg["dbname"])
+	}
+	panic("Unknown database")
+}
+
+func set_dbtype(db string) int {
+	switch db {
+	case "mysql":
+		return DB_MYSQL
+	case "postgres":
+		return DB_POSTGRES
+	default:
+		return DB_OTHER
+	}
+}
+
+func qfix(q string) string {
+	m := regexp.MustCompile(`\$\d+`)
+	if xdbtype == DB_MYSQL {
+		res := m.ReplaceAllString(q, "?")
+		return res
+	}
+	return q
+}
+
+func fix_session(db *sql.DB) {
+	db.Exec("set time_zone='+00:00'") // timezone UTC
+	if xdbtype == DB_MYSQL {
+		db.Exec("set session TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	}
+}
+
+func unix_tstamp(source string) string {
+	switch xdbtype {
+	case DB_MYSQL:
+		return fmt.Sprintf("unix_timestamp(%s)", source)
+	case DB_POSTGRES:
+		return fmt.Sprintf("extract(epoch from %s)::bigint", source)
+	}
+	panic("Unknown database")
+
+}
 func sender_permitted(xdata connData, db *sql.DB) bool {
 	if xdata.sender == "" {
 		return true
 	}
 	var cnt = 0
-	err := db.QueryRow("SELECT count(sender) FROM "+cfg["badmailfrom_table"]+" where ? like sender", xdata.sender).Scan(&cnt)
+	err := db.QueryRow(qfix("SELECT count(sender) FROM "+cfg["badmailfrom_table"]+" where $1 like sender"), xdata.sender).Scan(&cnt)
 	if err != nil {
-		xlog.Err("ERROR: " + err.Error())
+		xlog.Errorf("ERROR: %s", err.Error())
 		return true
 	}
 	return cnt == 0
@@ -91,9 +154,9 @@ func recipient_permitted(xdata connData, db *sql.DB) bool {
 		return true
 	}
 	var cnt = 0
-	err := db.QueryRow("SELECT count(rcpt) FROM "+cfg["badmailto_table"]+" where ? like rcpt", xdata.rcpt).Scan(&cnt)
+	err := db.QueryRow(qfix("SELECT count(rcpt) FROM "+cfg["badmailto_table"]+" where $1 like rcpt"), xdata.rcpt).Scan(&cnt)
 	if err != nil {
-		xlog.Err("ERROR: " + err.Error())
+		xlog.Errorf("ERROR: %s", err.Error())
 		return true
 	}
 	return cnt == 0
@@ -109,11 +172,11 @@ func policy_verify(xdata connData, db *sql.DB) string {
 	}
 
 	if !sender_permitted(xdata, db) {
-		xlog.Info("Rejecting bad sender " + xdata.sender)
+		xlog.Infof("Rejecting bad sender %s", xdata.sender)
 		return "REJECT bad sender"
 	}
 	if !recipient_permitted(xdata, db) {
-		xlog.Info("Rejecting bad recipient " + xdata.rcpt)
+		xlog.Infof("Rejecting bad recipient %s", xdata.rcpt)
 		return "REJECT bad recipient"
 	}
 	switch {
@@ -147,34 +210,38 @@ func policy_verify(xdata connData, db *sql.DB) string {
 	defer xmutex.Unlock()
 	tx, err := db.Begin()
 	if err != nil {
-		xlog.Err("TRANSACTION ERROR:" + err.Error())
+		xlog.Error("TRANSACTION ERROR:" + err.Error())
 		if *xdebug {
 			fmt.Println("ERROR STARTING TRANSACTION:", err.Error())
 		}
 		return "DUNNO"
 	}
 	defer tx.Commit()
-	err = tx.QueryRow("SELECT max, quota, unix_timestamp(ts), unix_timestamp(now()) FROM "+cfg["policy_table"]+" where type=? and item=? FOR UPDATE", xtype, xitem).Scan(&mx, &quota, &ts, &s_now)
+	q := fmt.Sprintf("SELECT max, quota, %s, %s FROM %s where type=$1 and item=$2 FOR UPDATE", unix_tstamp("ts"), unix_tstamp("now()"), cfg["policy_table"])
+	if *xdebug {
+		fmt.Printf(":: %s :: WITH <%s,%s>\n", q, xtype, xitem)
+	}
+	err = tx.QueryRow(qfix(q), xtype, xitem).Scan(&mx, &quota, &ts, &s_now)
 	switch {
 	case err == sql.ErrNoRows:
 		if *xdebug {
 			fmt.Println("NOT FOUND")
 		}
-		xlog.Info("New item: " + xtype + ":" + xitem)
+		xlog.Infof("New item: %s:%s", xtype, xitem)
 		fmax, _ = strconv.ParseFloat(cfg["defaultquota"], 64)
 		fquota = 0
 		last_ts = time.Now().Unix()
 		i_now = time.Now().Unix()
-		_, err = tx.Exec("INSERT INTO "+cfg["policy_table"]+" set type=?, item=?, max=?, quota=0, ts=now()", xtype, xitem, cfg["defaultquota"])
+		_, err = tx.Exec(qfix("INSERT INTO "+cfg["policy_table"]+" (type, item, max, quota, ts) values ($1, $2, $3, 0, now())"), xtype, xitem, cfg["defaultquota"])
 		if err != nil {
-			xlog.Err("INSERT ERROR:" + err.Error())
+			xlog.Errorf("INSERT ERROR: %s", err.Error())
 			if *xdebug {
 				fmt.Println("ERROR INSERTING:", err.Error())
 			}
 			return "DUNNO"
 		}
 	case err != nil:
-		xlog.Err("ERROR: " + err.Error())
+		xlog.Errorf("ERROR: %s", err.Error())
 		return "DUNNO"
 	default:
 		if *xdebug {
@@ -197,12 +264,12 @@ func policy_verify(xdata connData, db *sql.DB) string {
 		fmt.Println("NEW QUOTA: ", fquota)
 	}
 	if fquota > fmax {
-		xlog.Info(fmt.Sprintf("DEFERRING overquota for item %s:%s [%.2f/%.2f]", xtype, xitem, fquota, fmax))
+		xlog.Infof("DEFERRING overquota for item %s:%s [%.2f/%.2f]", xtype, xitem, fquota, fmax)
 		return "DEFER quota exceeded"
 	}
-	_, err = tx.Exec("UPDATE "+cfg["policy_table"]+" set quota=?, ts=now() where type=? and item=?", fquota, xtype, xitem)
+	_, err = tx.Exec(qfix("UPDATE "+cfg["policy_table"]+" set quota=$1, ts=now() where type=$2 and item=$3"), fquota, xtype, xitem)
 	if err != nil {
-		xlog.Err("UPDATE ERROR" + err.Error())
+		xlog.Error("UPDATE ERROR" + err.Error())
 		if *xdebug {
 			fmt.Println("ERROR UPDATING:", err.Error())
 		}
@@ -252,8 +319,7 @@ func handleRequest(conn net.Conn, db *sql.DB) {
 		}
 	}
 	db.Ping()
-	db.Exec("set time_zone='+00:00'") // timezone UTC
-	//db.Exec("set session TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+	fix_session(db)
 	db.Exec("set session TRANSACTION ISOLATION LEVEL READ COMMITTED")
 	resp := policy_verify(xdata, db)
 	conn.Write([]byte(fmt.Sprintf("action=%s\n\n", resp)))

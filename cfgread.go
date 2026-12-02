@@ -8,6 +8,11 @@ import (
 )
 
 const cfgfile = "/usr/local/etc/polka.cf"
+const (
+	DB_MYSQL = iota
+	DB_POSTGRES
+	DB_OTHER
+)
 
 var cfg map[string]string
 
