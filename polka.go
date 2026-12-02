@@ -30,6 +30,13 @@ type connData struct {
 	rcpt       string
 }
 
+const (
+	requestReadTimeout  = 30 * time.Second
+	requestWriteTimeout = 10 * time.Second
+	requestMaxLine      = 64 * 1024
+	maxConcurrentReqs   = 128
+)
+
 var (
 	xdbtype int
 	xlog    *logger
@@ -80,6 +87,7 @@ func main() {
 	}
 	defer db.Close()
 
+	slots := make(chan struct{}, maxConcurrentReqs)
 	for {
 		// Listen for an incoming connection.
 		conn, err := l.Accept()
@@ -88,7 +96,11 @@ func main() {
 			os.Exit(1)
 		}
 		// Handle connections in a new goroutine.
-		go handleRequest(conn, db)
+		slots <- struct{}{}
+		go func() {
+			defer func() { <-slots }()
+			handleRequest(conn, db)
+		}()
 	}
 }
 
@@ -313,37 +325,40 @@ func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 
 // Handles incoming requests.
 func handleRequest(conn net.Conn, db *sql.DB) {
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(requestReadTimeout))
+
 	var xdata connData
-	reader := bufio.NewReader(conn)
-	for {
-		s, err := reader.ReadString('\n')
-		if err != nil {
-			fmt.Println("Error reading:", err.Error())
-			break
-		}
-		s = strings.Trim(s, " \n\r")
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 0, 4096), requestMaxLine)
+	for sc.Scan() {
+		s := strings.TrimSpace(sc.Text())
 		s = strings.ToLower(s)
 		if s == "" {
 			break
 		}
-		vv := strings.SplitN(s, "=", 2)
-		if len(vv) < 2 {
-			fmt.Println("Error processing line")
+		key, value, found := strings.Cut(s, "=")
+		if !found {
+			xlog.Error("Error processing line")
 			continue
 		}
-		// if (*xdebug) { fmt.Println("..", s, ":", vv[0],"->",vv[1]) }
-		vv[0] = strings.Trim(vv[0], " \n\r")
-		vv[1] = strings.Trim(vv[1], " \n\r")
-		switch vv[0] {
+		// if (*xdebug) { fmt.Println("..", s, ":", key,"->",value) }
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		switch key {
 		case "sasl_username":
-			xdata.sasl_user = vv[1]
+			xdata.sasl_user = value
 		case "client_address":
-			xdata.ip_address = vv[1]
+			xdata.ip_address = value
 		case "sender":
-			xdata.sender = vv[1]
+			xdata.sender = value
 		case "recipient":
-			xdata.rcpt = vv[1]
+			xdata.rcpt = value
 		}
+	}
+	if err := sc.Err(); err != nil {
+		xlog.Errorf("Error reading request: %s", err.Error())
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -351,7 +366,6 @@ func handleRequest(conn net.Conn, db *sql.DB) {
 	if err != nil {
 		xlog.Errorf("Error acquiring DB connection: %s", err.Error())
 		conn.Write([]byte("action=DUNNO\n\n"))
-		conn.Close()
 		return
 	}
 	defer dbc.Close()
@@ -359,8 +373,10 @@ func handleRequest(conn net.Conn, db *sql.DB) {
 		xlog.Errorf("Error setting DB session: %s", err.Error())
 	}
 	resp := policy_verify(ctx, xdata, dbc)
-	conn.Write([]byte(formatPolicyResponse(resp)))
-	conn.Close()
+	conn.SetWriteDeadline(time.Now().Add(requestWriteTimeout))
+	if _, err := conn.Write([]byte(formatPolicyResponse(resp))); err != nil {
+		xlog.Errorf("Error writing response: %s", err.Error())
+	}
 }
 
 // formatPolicyResponse renders a policy decision in the Postfix protocol
