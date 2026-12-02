@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,10 @@ type connData struct {
 	sender     string
 	rcpt       string
 }
+
+// commit is set at build time with:
+// go build -ldflags "-X main.commit=$(git rev-parse --short=8 HEAD)"
+var commit = "unknown"
 
 const (
 	requestReadTimeout  = 30 * time.Second
@@ -68,6 +73,7 @@ func main() {
 		fmt.Println("Starting in debug mode")
 	}
 	xlog = newLogger(cfg["logtype"])
+	xlog.Infof("POLKA starting, commit %s", buildCommit())
 	daemon.SdNotify(false, "READY=1")
 	// Listen for incoming connections.
 	l, err := net.Listen("tcp", cfg["bind"]+":"+cfg["port"])
@@ -132,6 +138,22 @@ func main() {
 			handleRequest(conn, db)
 		}()
 	}
+}
+
+// buildCommit returns the commit injected with -ldflags, falling back to the
+// VCS revision recorded by the Go toolchain for local builds.
+func buildCommit() string {
+	if commit != "unknown" {
+		return commit
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" && len(setting.Value) >= 8 {
+				return setting.Value[:8]
+			}
+		}
+	}
+	return commit
 }
 
 func make_connstring(dbtype int) string {

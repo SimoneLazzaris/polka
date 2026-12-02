@@ -10,3 +10,18 @@ by the sysadmin simply updating the table.
 In addition, the daemon refuses messages from/to blacklisted sender/recipient, also stored in mysql tables.
 
 Used in production and very stable and effective.
+
+## Build
+
+The commit hash printed at startup is injected at build time:
+
+```sh
+go build -ldflags "-X main.commit=$(git rev-parse --short=8 HEAD)"
+```
+
+A plain `go build` falls back to the VCS revision recorded by the Go toolchain.
+For Docker, pass it as a build argument:
+
+```sh
+docker build --build-arg COMMIT=$(git rev-parse --short=8 HEAD) .
+```

@@ -244,6 +244,15 @@ func TestFixSessionSkipsUnknownBackend(t *testing.T) {
 	}
 }
 
+func TestBuildCommitUsesInjectedValue(t *testing.T) {
+	old := commit
+	t.Cleanup(func() { commit = old })
+	commit = "deadbeef"
+	if got := buildCommit(); got != "deadbeef" {
+		t.Errorf("buildCommit() = %q, want deadbeef", got)
+	}
+}
+
 func TestNewLoggerStderr(t *testing.T) {
 	for _, mode := range []string{"stderr", "console"} {
 		l := newLogger(mode)
