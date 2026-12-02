@@ -62,6 +62,7 @@ func init() {
 }
 
 func main() {
+	fmt.Printf("POLKA starting, commit %s\n", buildCommit())
 	flag.Parse()
 	InitCfg(*xconfig)
 	if err := validateConfig(); err != nil {
@@ -73,7 +74,6 @@ func main() {
 		fmt.Println("Starting in debug mode")
 	}
 	xlog = newLogger(cfg["logtype"])
-	xlog.Infof("POLKA starting, commit %s", buildCommit())
 	daemon.SdNotify(false, "READY=1")
 	// Listen for incoming connections.
 	l, err := net.Listen("tcp", cfg["bind"]+":"+cfg["port"])
