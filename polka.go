@@ -54,16 +54,16 @@ var (
 func init() {
 	xdebug = flag.Bool("debug", false, "enable debugging")
 	xconfig = flag.String("config", defaultCfgfile, "path to configuration file")
-	flag.Parse()
-	InitCfg(*xconfig)
-	InitReputation()
 }
 
 func main() {
+	flag.Parse()
+	InitCfg(*xconfig)
 	if err := validateConfig(); err != nil {
 		fmt.Fprintln(os.Stderr, "Configuration error:", err)
 		os.Exit(1)
 	}
+	InitReputation()
 	if *xdebug {
 		fmt.Println("Starting in debug mode")
 	}
@@ -231,6 +231,14 @@ func insertPolicyQuery(table string) string {
 	panic("Unknown database")
 }
 
+// nextQuota refills the bucket since the last message and then counts the
+// current one. The clamp applies to the refill only, so a message arriving
+// after a long idle period is still counted instead of being free.
+func nextQuota(quota, max float64, deltaT int64) float64 {
+	refilled := math.Max(0.0, quota-float64(deltaT)*max/3600.0)
+	return refilled + 1.0
+}
+
 func sender_permitted(ctx context.Context, xdata connData, dbc *sql.Conn) bool {
 	if xdata.sender == "" {
 		return true
@@ -361,7 +369,7 @@ func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 	if *xdebug {
 		fmt.Println("DeltaT: ", delta_t)
 	}
-	fquota = math.Max(0.0, fquota-(float64(delta_t)*fmax/3600.0)+1.0)
+	fquota = nextQuota(fquota, fmax, delta_t)
 	if *xdebug {
 		fmt.Println("NEW QUOTA: ", fquota)
 	}
