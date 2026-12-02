@@ -190,7 +190,11 @@ func newUnavailableDB(t *testing.T) *sql.DB {
 // cannot be reached, so every request exercises the DUNNO path.
 func exchange(t *testing.T, payload string) string {
 	t.Helper()
-	db := newUnavailableDB(t)
+	return exchangeWithDB(t, newUnavailableDB(t), payload)
+}
+
+func exchangeWithDB(t *testing.T, db *sql.DB, payload string) string {
+	t.Helper()
 	client, server := net.Pipe()
 
 	done := make(chan struct{})
