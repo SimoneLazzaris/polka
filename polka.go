@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysql "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
 
 	//	"log"
@@ -86,6 +87,14 @@ func main() {
 		os.Exit(99)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(20)
+	db.SetMaxIdleConns(20)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	pingCtx, cancelPing := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := db.PingContext(pingCtx); err != nil {
+		xlog.Errorf("Database unreachable at startup: %s", err.Error())
+	}
+	cancelPing()
 
 	slots := make(chan struct{}, maxConcurrentReqs)
 	for {
@@ -107,9 +116,29 @@ func main() {
 func make_connstring(dbtype int) string {
 	switch dbtype {
 	case DB_MYSQL:
-		return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?autocommit=true", cfg["dbuser"], cfg["dbpass"], cfg["dbhost"], cfg["dbport"], cfg["dbname"])
+		c := mysql.NewConfig()
+		c.User = cfg["dbuser"]
+		c.Passwd = cfg["dbpass"]
+		c.Net = "tcp"
+		c.Addr = net.JoinHostPort(cfg["dbhost"], cfg["dbport"])
+		c.DBName = cfg["dbname"]
+		c.Timeout = 5 * time.Second
+		c.ReadTimeout = 5 * time.Second
+		c.WriteTimeout = 5 * time.Second
+		c.Params = map[string]string{"autocommit": "true"}
+		return c.FormatDSN()
 	case DB_POSTGRES:
-		return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", cfg["dbhost"], cfg["dbport"], cfg["dbuser"], cfg["dbpass"], cfg["dbname"])
+		q := url.Values{}
+		q.Set("sslmode", "disable")
+		q.Set("connect_timeout", "5")
+		u := url.URL{
+			Scheme:   "postgres",
+			User:     url.UserPassword(cfg["dbuser"], cfg["dbpass"]),
+			Host:     net.JoinHostPort(cfg["dbhost"], cfg["dbport"]),
+			Path:     "/" + cfg["dbname"],
+			RawQuery: q.Encode(),
+		}
+		return u.String()
 	}
 	panic("Unknown database")
 }
