@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
@@ -119,11 +120,22 @@ func qfix(q string) string {
 	return q
 }
 
-func fix_session(db *sql.DB) {
-	db.Exec("set time_zone='+00:00'") // timezone UTC
-	if xdbtype == DB_MYSQL {
-		db.Exec("set session TRANSACTION ISOLATION LEVEL READ COMMITTED")
+// fixSession applies per-connection settings. It must run on the same
+// *sql.Conn that the following transaction uses, because database/sql pools
+// connections and session state is not guaranteed to persist across calls.
+func fixSession(ctx context.Context, dbc *sql.Conn) error {
+	if xdbtype != DB_MYSQL {
+		// PostgreSQL: timezone and isolation are set through the DSN, and
+		// "set time_zone" is not a valid PostgreSQL statement.
+		return nil
 	}
+	if _, err := dbc.ExecContext(ctx, "set time_zone='+00:00'"); err != nil { // timezone UTC
+		return err
+	}
+	if _, err := dbc.ExecContext(ctx, "set session TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
+	return nil
 }
 
 func unix_tstamp(source string) string {
@@ -136,12 +148,12 @@ func unix_tstamp(source string) string {
 	panic("Unknown database")
 
 }
-func sender_permitted(xdata connData, db *sql.DB) bool {
+func sender_permitted(ctx context.Context, xdata connData, dbc *sql.Conn) bool {
 	if xdata.sender == "" {
 		return true
 	}
 	var cnt = 0
-	err := db.QueryRow(qfix("SELECT count(sender) FROM "+cfg["badmailfrom_table"]+" where $1 like sender"), xdata.sender).Scan(&cnt)
+	err := dbc.QueryRowContext(ctx, qfix("SELECT count(sender) FROM "+cfg["badmailfrom_table"]+" where $1 like sender"), xdata.sender).Scan(&cnt)
 	if err != nil {
 		xlog.Errorf("ERROR: %s", err.Error())
 		return true
@@ -149,12 +161,12 @@ func sender_permitted(xdata connData, db *sql.DB) bool {
 	return cnt == 0
 }
 
-func recipient_permitted(xdata connData, db *sql.DB) bool {
+func recipient_permitted(ctx context.Context, xdata connData, dbc *sql.Conn) bool {
 	if xdata.rcpt == "" {
 		return true
 	}
 	var cnt = 0
-	err := db.QueryRow(qfix("SELECT count(rcpt) FROM "+cfg["badmailto_table"]+" where $1 like rcpt"), xdata.rcpt).Scan(&cnt)
+	err := dbc.QueryRowContext(ctx, qfix("SELECT count(rcpt) FROM "+cfg["badmailto_table"]+" where $1 like rcpt"), xdata.rcpt).Scan(&cnt)
 	if err != nil {
 		xlog.Errorf("ERROR: %s", err.Error())
 		return true
@@ -162,7 +174,7 @@ func recipient_permitted(xdata connData, db *sql.DB) bool {
 	return cnt == 0
 }
 
-func policy_verify(xdata connData, db *sql.DB) string {
+func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 	var xtype, xitem, mx, quota, ts, s_now string
 	var fmax, fquota float64
 	var last_ts, i_now int64
@@ -171,11 +183,11 @@ func policy_verify(xdata connData, db *sql.DB) string {
 		sender_accounting = 0
 	}
 
-	if !sender_permitted(xdata, db) {
+	if !sender_permitted(ctx, xdata, dbc) {
 		xlog.Infof("Rejecting bad sender %s", xdata.sender)
 		return "REJECT bad sender"
 	}
-	if !recipient_permitted(xdata, db) {
+	if !recipient_permitted(ctx, xdata, dbc) {
 		xlog.Infof("Rejecting bad recipient %s", xdata.rcpt)
 		return "REJECT bad recipient"
 	}
@@ -208,7 +220,7 @@ func policy_verify(xdata connData, db *sql.DB) string {
 	}
 	xmutex.Lock()
 	defer xmutex.Unlock()
-	tx, err := db.Begin()
+	tx, err := dbc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		xlog.Error("TRANSACTION ERROR:" + err.Error())
 		if *xdebug {
@@ -216,7 +228,7 @@ func policy_verify(xdata connData, db *sql.DB) string {
 		}
 		return "DUNNO"
 	}
-	defer tx.Commit()
+	defer tx.Rollback() // no-op after a successful Commit
 	q := fmt.Sprintf("SELECT max, quota, %s, %s FROM %s where type=$1 and item=$2 FOR UPDATE", unix_tstamp("ts"), unix_tstamp("now()"), cfg["policy_table"])
 	if *xdebug {
 		fmt.Printf(":: %s :: WITH <%s,%s>\n", q, xtype, xitem)
@@ -279,6 +291,13 @@ func policy_verify(xdata connData, db *sql.DB) string {
 	if repu_logmsg != "" {
 		logmsg += repu_logmsg
 	}
+	if err := tx.Commit(); err != nil {
+		xlog.Errorf("COMMIT ERROR: %s", err.Error())
+		if *xdebug {
+			fmt.Println("ERROR COMMITTING:", err.Error())
+		}
+		return "DUNNO"
+	}
 	xlog.Info(logmsg)
 	return "DUNNO" // not OK so we can pipe more checks in postfix
 
@@ -318,10 +337,20 @@ func handleRequest(conn net.Conn, db *sql.DB) {
 			xdata.rcpt = vv[1]
 		}
 	}
-	db.Ping()
-	fix_session(db)
-	db.Exec("set session TRANSACTION ISOLATION LEVEL READ COMMITTED")
-	resp := policy_verify(xdata, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dbc, err := db.Conn(ctx)
+	if err != nil {
+		xlog.Errorf("Error acquiring DB connection: %s", err.Error())
+		conn.Write([]byte("action=DUNNO\n\n"))
+		conn.Close()
+		return
+	}
+	defer dbc.Close()
+	if err := fixSession(ctx, dbc); err != nil {
+		xlog.Errorf("Error setting DB session: %s", err.Error())
+	}
+	resp := policy_verify(ctx, xdata, dbc)
 	conn.Write([]byte(fmt.Sprintf("action=%s\n\n", resp)))
 	conn.Close()
 }
