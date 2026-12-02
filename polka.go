@@ -34,13 +34,15 @@ var (
 	xdbtype int
 	xlog    *logger
 	xdebug  *bool
+	xconfig *string
 	xmutex  sync.Mutex
 )
 
 func init() {
 	xdebug = flag.Bool("debug", false, "enable debugging")
+	xconfig = flag.String("config", defaultCfgfile, "path to configuration file")
 	flag.Parse()
-	InitCfg()
+	InitCfg(*xconfig)
 	InitReputation()
 }
 
@@ -49,7 +51,6 @@ func main() {
 		fmt.Println("Starting in debug mode")
 	}
 	xlog = newLogger(cfg["logtype"])
-	daemon.SdNotify(false, "READY=1")
 	// Listen for incoming connections.
 	l, err := net.Listen("tcp", cfg["bind"]+":"+cfg["port"])
 	if err != nil {
@@ -57,6 +58,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer l.Close()
+	notifySystemd()
 
 	// open connection to the database
 	dbtype := ""
@@ -87,6 +89,22 @@ func main() {
 		}
 		// Handle connections in a new goroutine.
 		go handleRequest(conn, db)
+	}
+}
+
+// notifySystemd sends the readiness notification only when running under a
+// service manager that requested it. SdNotify itself also no-ops without
+// NOTIFY_SOCKET, but checking here makes the intent explicit and lets us log
+// real delivery failures.
+func notifySystemd() {
+	if os.Getenv("NOTIFY_SOCKET") == "" {
+		return
+	}
+	if *xdebug {
+		fmt.Println("Notifying systemd of readiness")
+	}
+	if _, err := daemon.SdNotify(false, daemon.SdNotifyReady); err != nil {
+		xlog.Errorf("Error notifying systemd: %s", err.Error())
 	}
 }
 

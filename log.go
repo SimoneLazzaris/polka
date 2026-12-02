@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"log/syslog"
+	"os"
 )
 
 const (
@@ -22,15 +23,27 @@ func newLogger(mode string) *logger {
 	case "stderr", "console":
 		md = LOG_STDERR
 	}
+	if md == LOG_SYSLOG && !syslogAvailable() {
+		log.Print("syslog socket /dev/log not available, logging to stderr")
+		md = LOG_STDERR
+	}
 	l := logger{mode: md}
 	if l.mode == LOG_SYSLOG {
 		var err error
 		l.sys, err = syslog.New(syslog.LOG_INFO|syslog.LOG_MAIL, "POLKA")
 		if err != nil {
-			panic("Unable to setup system logger")
+			log.Printf("unable to connect to syslog, logging to stderr: %s", err)
+			l.mode = LOG_STDERR
 		}
 	}
 	return &l
+}
+
+// syslogAvailable reports whether the local syslog socket exists. Containers
+// and non-systemd hosts usually do not provide one.
+func syslogAvailable() bool {
+	fi, err := os.Stat("/dev/log")
+	return err == nil && !fi.IsDir()
 }
 
 func (l *logger) Error(e string) {

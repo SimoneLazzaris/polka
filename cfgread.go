@@ -7,7 +7,8 @@ import (
 	"strings"
 )
 
-const cfgfile = "/usr/local/etc/polka.cf"
+const defaultCfgfile = "/usr/local/etc/polka.cf"
+
 const (
 	DB_MYSQL = iota
 	DB_POSTGRES
@@ -16,11 +17,11 @@ const (
 
 var cfg map[string]string
 
-func InitCfg() {
+func InitCfg(path string) {
 	cfg = make(map[string]string)
-	f, err := os.Open(cfgfile)
+	f, err := os.Open(path)
 	if err != nil {
-		panic(fmt.Sprintf("Unable to read configuration file %s", cfgfile))
+		panic(fmt.Sprintf("Unable to read configuration file %s: %s", path, err))
 	}
 	defer f.Close()
 	rd := bufio.NewReader(f)
