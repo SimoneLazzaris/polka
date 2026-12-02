@@ -13,13 +13,20 @@ Used in production and very stable and effective.
 
 ## Build
 
-The commit hash printed at startup is injected at build time:
+Just build it:
+
+```sh
+go build
+```
+
+Inside a git checkout the Go toolchain records `vcs.revision` in the binary and
+polka prints its first 8 characters at startup. Where that metadata is missing
+(release tarball, container build context without `.git`), inject it explicitly:
 
 ```sh
 go build -ldflags "-X main.commit=$(git rev-parse --short=8 HEAD)"
 ```
 
-A plain `go build` falls back to the VCS revision recorded by the Go toolchain.
 For Docker, pass it as a build argument:
 
 ```sh
