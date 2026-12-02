@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,10 +23,12 @@ type fakeRow struct {
 }
 
 type fakeStore struct {
-	mu     sync.Mutex
-	rows   map[string]*fakeRow
-	clock  time.Time
-	frozen bool
+	mu            sync.Mutex
+	rows          map[string]*fakeRow
+	badSenders    []string
+	badRecipients []string
+	clock         time.Time
+	frozen        bool
 }
 
 func newFakeStore() *fakeStore {
@@ -53,6 +56,37 @@ func (s *fakeStore) quota(typ, item string) (float64, float64, bool) {
 		return 0, 0, false
 	}
 	return *row.max, *row.quota, true
+}
+
+func (s *fakeStore) blockSender(pattern string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.badSenders = append(s.badSenders, pattern)
+}
+
+func (s *fakeStore) blockRecipient(pattern string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.badRecipients = append(s.badRecipients, pattern)
+}
+
+// likeMatch implements the SQL LIKE semantics the blacklist relies on:
+// '%' matches any run of characters, '_' matches one, case-insensitively.
+func likeMatch(pattern, value string) bool {
+	var b strings.Builder
+	b.WriteString("(?is)^")
+	for _, r := range pattern {
+		switch r {
+		case '%':
+			b.WriteString(".*")
+		case '_':
+			b.WriteString(".")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	b.WriteString("$")
+	return regexp.MustCompile(b.String()).MatchString(value)
 }
 
 func policyKey(typ, item string) string { return typ + "\x00" + item }
@@ -163,7 +197,17 @@ func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.N
 
 	switch {
 	case strings.HasPrefix(q, "select count("):
-		return &fakeRows{count: new(int64)}, nil
+		patterns := s.badRecipients
+		if strings.Contains(q, "from badmailfrom") {
+			patterns = s.badSenders
+		}
+		var count int64
+		for _, pattern := range patterns {
+			if likeMatch(pattern, namedString(args[0])) {
+				count++
+			}
+		}
+		return &fakeRows{count: &count}, nil
 
 	case strings.HasPrefix(q, "select max, quota"):
 		row, ok := s.rows[policyKey(namedString(args[0]), namedString(args[1]))]
