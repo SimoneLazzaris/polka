@@ -242,8 +242,14 @@ func policy_verify(ctx context.Context, xdata connData, dbc *sql.Conn) string {
 		xlog.Infof("New item: %s:%s", xtype, xitem)
 		fmax, _ = strconv.ParseFloat(cfg["defaultquota"], 64)
 		fquota = 0
-		last_ts = time.Now().Unix()
-		i_now = time.Now().Unix()
+		// Use the database clock, like the rest of the quota math, so client
+		// clock skew cannot inflate the refill of a brand-new entry.
+		if err := tx.QueryRow(qfix("SELECT " + unix_tstamp("now()"))).Scan(&s_now); err != nil {
+			xlog.Errorf("ERROR READING DB TIME: %s", err.Error())
+			return "DUNNO"
+		}
+		i_now, _ = strconv.ParseInt(s_now, 10, 64)
+		last_ts = i_now
 		_, err = tx.Exec(qfix("INSERT INTO "+cfg["policy_table"]+" (type, item, max, quota, ts) values ($1, $2, $3, 0, now())"), xtype, xitem, cfg["defaultquota"])
 		if err != nil {
 			xlog.Errorf("INSERT ERROR: %s", err.Error())
@@ -351,6 +357,17 @@ func handleRequest(conn net.Conn, db *sql.DB) {
 		xlog.Errorf("Error setting DB session: %s", err.Error())
 	}
 	resp := policy_verify(ctx, xdata, dbc)
-	conn.Write([]byte(fmt.Sprintf("action=%s\n\n", resp)))
+	conn.Write([]byte(formatPolicyResponse(resp)))
 	conn.Close()
+}
+
+// formatPolicyResponse renders a policy decision in the Postfix protocol
+// format. The first word is the action; any remaining words must be sent as
+// the text attribute, otherwise Postfix ignores them.
+func formatPolicyResponse(resp string) string {
+	action, text, found := strings.Cut(resp, " ")
+	if !found {
+		return fmt.Sprintf("action=%s\n\n", action)
+	}
+	return fmt.Sprintf("action=%s text=%s\n\n", action, text)
 }
